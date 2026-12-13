@@ -1,0 +1,278 @@
+diff --git a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
+index 7d81c58..a324831 100644
+--- a/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
++++ b/UefiCpuPkg/Library/ArmMmuLib/AArch64/ArmMmuLibCore.c
+@@ -31,6 +31,36 @@
+ #include <Library/HobLib.h>
+ #include "ArmMmuLibInternal.h"
+ 
++#ifdef CAMELLIA_MMU_SEC_PROGRESS
++VOID
++CamelliaSecProgress (
++  IN UINT32   Color,
++  IN BOOLEAN  MmuEnabled
++  );
++VOID
++CamelliaEnableMmuAndMark (
++  IN volatile UINT32  *Pixels
++  );
++
++VOID
++CamelliaRunMmuAccessProbes (
++  IN volatile UINT32  *Pixels
++  );
++
++VOID
++CamelliaSecStage (
++  IN UINT32       Stage,
++  IN CONST CHAR8  *Label
++  );
++
++VOID *
++CamelliaMmuMarkerPage (
++  VOID
++  );
++
++extern UINT8  SecVectorTable[];
++#endif
++
+ STATIC  ARM_REPLACE_LIVE_TRANSLATION_ENTRY  mReplaceLiveEntryFunc = ArmReplaceLiveTranslationEntry;
+ 
+ /**
+@@ -709,6 +739,72 @@ ArmSetMemoryAttributes (
+            );
+ }
+ 
++#ifdef CAMELLIA_MMU_SEC_PROGRESS
++STATIC
++VOID
++CamelliaPublishPageTables (
++  IN UINT64  *Table,
++  IN INTN     Level,
++  IN UINTN    EntryCount
++  )
++{
++  UINTN   Index;
++  UINT64  Entry;
++
++  if (Level < 3) {
++    for (Index = 0; Index < EntryCount; Index++) {
++      Entry = Table[Index];
++      if (IsTableEntry (Entry, Level)) {
++        CamelliaPublishPageTables (
++          (UINT64 *)(UINTN)GetOutputAddress (Entry, FALSE, 0),
++          Level + 1,
++          TT_ENTRY_COUNT
++          );
++      }
++    }
++  }
++
++  WriteBackDataCacheRange (Table, EntryCount * sizeof (*Table));
++}
++
++STATIC
++UINT64
++CamelliaBootMapping (
++  IN CONST UINT64  *Table,
++  IN UINTN          Address,
++  IN INTN           Level
++  )
++{
++  UINTN   Shift;
++  UINT64  Entry;
++  UINT64  BlockMask;
++
++  // This device uses 4 KiB translation granules and does not implement LPA2.
++  for (; (Level >= 0) && (Level <= 3); Level++) {
++    Shift = EFI_PAGE_SHIFT + (3 - Level) * BITS_PER_LEVEL;
++    Entry = Table[(Address >> Shift) & (TT_ENTRY_COUNT - 1)];
++    if (IsBlockEntry (Entry, Level) && (Level > 0)) {
++      BlockMask = (1ULL << Shift) - 1;
++      if (((GetOutputAddress (Entry, FALSE, 0) & ~BlockMask) ==
++           (Address & ~BlockMask)) && ((Entry & TT_AF) != 0))
++      {
++        return Entry;
++      }
++
++      break;
++    }
++
++    if (!IsTableEntry (Entry, Level)) {
++      break;
++    }
++
++    Table = (CONST UINT64 *)(UINTN)GetOutputAddress (Entry, FALSE, 0);
++  }
++
++  return 0;
++}
++#endif
++
+ EFI_STATUS
+ EFIAPI
+ ArmConfigureMmu (
+@@ -829,6 +925,9 @@ ArmConfigureMmu (
+ 
+   // Set TCR
+   ArmSetTCR (TCR);
++#ifdef CAMELLIA_MMU_SEC_PROGRESS
++  CamelliaSecProgress (0x00FF8000U, FALSE);
++#endif
+ 
+   // Allocate pages for translation table
+   TranslationTable = AllocatePages (1);
+@@ -872,6 +971,9 @@ ArmConfigureMmu (
+   // EFI_MEMORY_WT ==> MAIR_ATTR_NORMAL_MEMORY_WRITE_THROUGH
+   // EFI_MEMORY_WB ==> MAIR_ATTR_NORMAL_MEMORY_WRITE_BACK
+   //
++#ifdef CAMELLIA_MMU_SEC_PROGRESS
++  CamelliaSecProgress (0x008000FFU, FALSE);
++#endif
+   ArmSetMAIR (
+     MAIR_ATTR (TT_ATTR_INDX_DEVICE_MEMORY, MAIR_ATTR_DEVICE_MEMORY)               |
+     MAIR_ATTR (TT_ATTR_INDX_MEMORY_NON_CACHEABLE, MAIR_ATTR_NORMAL_MEMORY_NON_CACHEABLE) |
+@@ -893,9 +995,54 @@ ArmConfigureMmu (
+     ArmDisableAlignmentCheck ();
+     ArmEnableStackAlignmentCheck ();
+     ArmEnableInstructionCache ();
+-    ArmEnableDataCache ();
++#ifdef CAMELLIA_MMU_SEC_PROGRESS
++    INTN   RootLevel;
++    UINTN  MarkerPage;
++    UINT64 CodeEntry;
++    UINT64 VectorEntry;
++    UINT64 StackEntry;
++    UINT64 ExecuteNever;
++
++    RootLevel    = GetRootTableLevel (T0SZ);
++    MarkerPage   = (UINTN)CamelliaMmuMarkerPage ();
++    ExecuteNever = TranslationRegimeIsDual () ? TT_PXN_MASK : TT_XN_MASK;
++    CodeEntry    = CamelliaBootMapping (TranslationTable, (UINTN)CamelliaEnableMmuAndMark, RootLevel);
++    VectorEntry  = CamelliaBootMapping (TranslationTable, (UINTN)SecVectorTable, RootLevel);
++    StackEntry   = CamelliaBootMapping (TranslationTable, (UINTN)&Status, RootLevel);
++    if (ArmLpa2Enabled () || (CodeEntry == 0) || (VectorEntry == 0) || (StackEntry == 0) ||
++        (((CodeEntry | VectorEntry) & ExecuteNever) != 0) || ((StackEntry & TT_AP_NO_RO) != 0) ||
++        (CamelliaBootMapping (TranslationTable, 0xA4000000U, RootLevel) == 0))
++    {
++      CamelliaSecProgress (0x00FFD000U, FALSE);
++      Status = EFI_DEVICE_ERROR;
++      goto FreeTranslationTable;
++    }
++
++    CamelliaPublishPageTables (TranslationTable, RootLevel, RootTableEntryCount);
+ 
++    if ((MarkerPage == 0) ||
++        (CamelliaBootMapping (TranslationTable, MarkerPage, RootLevel) == 0))
++    {
++      // Make a missing display mapping observable before entering a blind test.
++      CamelliaSecProgress (0x00FFA0C0U, FALSE);
++      MarkerPage = 0;
++    } else {
++      CamelliaSecProgress (0x00FF0000U, FALSE);
++    }
++
++    CamelliaRunMmuAccessProbes ((VOID *)MarkerPage);
++    CamelliaSecStage (10, "ENABLE MMU NEXT");
++    CamelliaEnableMmuAndMark ((VOID *)MarkerPage);
++    // Blue proves that normal C code and the mapped renderer ran with M=1/C=0.
++    CamelliaSecProgress (0x000000FFU, TRUE);
++    CamelliaSecStage (11, "ENABLE CACHE NEXT");
++    ArmEnableDataCache ();
++    CamelliaSecProgress (0x0000FFFFU, TRUE);
++    CamelliaSecStage (12, "CACHE ENABLED");
++#else
++    ArmEnableDataCache ();
+     ArmEnableMmu ();
++#endif
+   }
+ 
+   return EFI_SUCCESS;
+diff --git a/UefiCpuPkg/Library/ArmMmuLib/ArmMmuCamelliaSecLib.inf b/UefiCpuPkg/Library/ArmMmuLib/ArmMmuCamelliaSecLib.inf
+new file mode 100644
+index 0000000..fb203dd
+--- /dev/null
++++ b/UefiCpuPkg/Library/ArmMmuLib/ArmMmuCamelliaSecLib.inf
+@@ -0,0 +1,38 @@
++#/** @file
++#
++#  Copyright (c) 2016 Linaro Ltd. All rights reserved.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++#
++#
++#**/
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = ArmMmuCamelliaSecLib
++  FILE_GUID                      = 682a7d7e-729f-4a14-9bcd-b4b70f476798
++  MODULE_TYPE                    = BASE
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = ArmMmuLib
++  CONSTRUCTOR                    = ArmMmuBaseLibConstructor
++
++[Sources.AARCH64]
++  ArmMmuLibInternal.h
++  AArch64/ArmMmuLibCore.c
++  AArch64/ArmMmuLibReplaceEntry.S
++
++[Packages]
++  MdePkg/MdePkg.dec
++  UefiCpuPkg/UefiCpuPkg.dec
++
++[LibraryClasses]
++  ArmLib
++  CacheMaintenanceLib
++  HobLib
++  MemoryAllocationLib
++
++[Guids]
++  gArmMmuReplaceLiveTranslationEntryFuncGuid
++
++[BuildOptions]
++  *_*_AARCH64_CC_FLAGS = -DCAMELLIA_MMU_SEC_PROGRESS
+diff --git a/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c b/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
+index 3c20568..f5f5bcf 100644
+--- a/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
++++ b/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
+@@ -7,6 +7,9 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+ 
+ #include "DxeMain.h"
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++#include "../../../../../Platforms/Xiaomi/camelliaPkg/Include/JumpLiveStatus.h"
++#endif
+ 
+ //
+ // DXE Core Global Variables for Protocols from PEI
+@@ -814,6 +817,9 @@ CoreExitBootServices (
+   // Notify other drivers that we are exiting boot services.
+   //
+   CoreNotifySignalList (&gEfiEventExitBootServicesGuid);
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  JumpLiveStage (91, "EXIT CALLBACKS DONE");
++#endif
+ 
+   //
+   // Report that ExitBootServices() has been called
+@@ -824,6 +830,9 @@ CoreExitBootServices (
+     );
+ 
+   MemoryProtectionExitBootServicesCallback ();
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  JumpLiveStage (92, "MEMORY PROTECTION DONE");
++#endif
+ 
+   //
+   // Disable interrupt of Debug timer.
+@@ -861,6 +870,9 @@ CoreExitBootServices (
+   // Update the AtRuntime field in Runtiem AP.
+   //
+   gRuntime->AtRuntime = TRUE;
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  JumpLiveStage (93, "UEFI EXIT SUCCESS RETURN");
++#endif
+ 
+   return Status;
+ }

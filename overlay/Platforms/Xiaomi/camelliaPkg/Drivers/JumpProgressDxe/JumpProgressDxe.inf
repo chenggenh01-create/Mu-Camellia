@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION   = 0x00010005
+  BASE_NAME     = CamelliaJumpProgressDxe
+  FILE_GUID     = 0392AD32-993A-4B77-91C3-2133328965FC
+  MODULE_TYPE   = DXE_DRIVER
+  ENTRY_POINT   = JumpProgressEntry
+
+[Sources]
+  JumpProgressDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  DxeServicesTableLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiCpuArchProtocolGuid
+  gHardwareInterrupt2ProtocolGuid
+  gEfiTimerArchProtocolGuid
+  gEfiBdsArchProtocolGuid
+
+[Guids]
+  gEfiEndOfDxeEventGroupGuid
+  gEfiEventReadyToBootGuid
+  gEfiEventExitBootServicesGuid
+
+[Depex]
+  TRUE

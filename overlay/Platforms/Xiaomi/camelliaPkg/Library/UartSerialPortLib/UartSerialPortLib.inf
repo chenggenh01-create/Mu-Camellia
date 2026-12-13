@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION   = 0x00010005
+  BASE_NAME     = CamelliaUartSerialPortLib
+  FILE_GUID     = 0C96ACF1-8E37-4AC6-9A0D-9A2ED8394809
+  MODULE_TYPE   = BASE
+  LIBRARY_CLASS = SerialPortLib
+
+[Sources]
+  UartSerialPortLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  IoLib

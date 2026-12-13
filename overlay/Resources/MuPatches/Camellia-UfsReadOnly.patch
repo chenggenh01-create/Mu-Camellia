@@ -1,0 +1,1305 @@
+diff --git a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsDevConfigProtocol.c b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsDevConfigProtocol.c
+index 07ec590..e5af1cc 100644
+--- a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsDevConfigProtocol.c
++++ b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsDevConfigProtocol.c
+@@ -28,6 +28,7 @@
+   @retval EFI_INVALID_PARAMETER This is NULL or Descriptor is NULL or DescSize is NULL.
+                                 DescId, Index and Selector are invalid combination to point to a
+                                 type of UFS device descriptor.
++  @retval EFI_WRITE_PROTECTED  Configuration writes are disabled on this platform.
+   @retval EFI_DEVICE_ERROR      The device descriptor is not read/written successfully.
+ 
+ **/
+@@ -46,15 +47,18 @@ UfsRwUfsDescriptor (
+   EFI_STATUS                  Status;
+   UFS_PASS_THRU_PRIVATE_DATA  *Private;
+ 
+-  Private = UFS_PASS_THRU_PRIVATE_DATA_FROM_DEV_CONFIG (This);
+-
+   if ((This == NULL) || (Descriptor == NULL) || (DescSize == NULL)) {
+     return EFI_INVALID_PARAMETER;
+   }
+ 
++  if (!Read) {
++    return EFI_WRITE_PROTECTED;
++  }
++
++  Private = UFS_PASS_THRU_PRIVATE_DATA_FROM_DEV_CONFIG (This);
+   Status = UfsRwDeviceDesc (
+              Private,
+-             Read,
++             TRUE,
+              DescId,
+              Index,
+              Selector,
+@@ -83,6 +87,7 @@ UfsRwUfsDescriptor (
+   @retval EFI_SUCCESS           The flag descriptor is set/clear successfully.
+   @retval EFI_INVALID_PARAMETER This is NULL or Flag is NULL.
+                                 FlagId is an invalid UFS flag ID.
++  @retval EFI_WRITE_PROTECTED  Configuration writes are disabled on this platform.
+   @retval EFI_DEVICE_ERROR      The flag is not set/clear successfully.
+ 
+ **/
+@@ -98,13 +103,16 @@ UfsRwUfsFlag (
+   EFI_STATUS                  Status;
+   UFS_PASS_THRU_PRIVATE_DATA  *Private;
+ 
+-  Private = UFS_PASS_THRU_PRIVATE_DATA_FROM_DEV_CONFIG (This);
+-
+   if ((This == NULL) || (Flag == NULL)) {
+     return EFI_INVALID_PARAMETER;
+   }
+ 
+-  Status = UfsRwFlags (Private, Read, FlagId, Flag);
++  if (!Read) {
++    return EFI_WRITE_PROTECTED;
++  }
++
++  Private = UFS_PASS_THRU_PRIVATE_DATA_FROM_DEV_CONFIG (This);
++  Status = UfsRwFlags (Private, TRUE, FlagId, Flag);
+   if (Status == EFI_TIMEOUT) {
+     Status = EFI_DEVICE_ERROR;
+   }
+@@ -132,6 +140,7 @@ UfsRwUfsFlag (
+   @retval EFI_INVALID_PARAMETER This is NULL or Attribute is NULL or AttrSize is NULL.
+                                 AttrId, Index and Selector are invalid combination to point to a
+                                 type of UFS attribute.
++  @retval EFI_WRITE_PROTECTED  Configuration writes are disabled on this platform.
+   @retval EFI_DEVICE_ERROR      The attribute is not read/written successfully.
+ 
+ **/
+@@ -151,9 +160,6 @@ UfsRwUfsAttribute (
+   UFS_PASS_THRU_PRIVATE_DATA  *Private;
+   UINT32                      Attribute32;
+ 
+-  Private     = UFS_PASS_THRU_PRIVATE_DATA_FROM_DEV_CONFIG (This);
+-  Attribute32 = 0;
+-
+   if ((This == NULL) || (Attribute == NULL) || (AttrSize == NULL)) {
+     return EFI_INVALID_PARAMETER;
+   }
+@@ -167,21 +173,21 @@ UfsRwUfsAttribute (
+   }
+ 
+   if (!Read) {
+-    CopyMem (&Attribute32, Attribute, *AttrSize);
++    return EFI_WRITE_PROTECTED;
+   }
+ 
+-  Status = UfsRwAttributes (
++  Private     = UFS_PASS_THRU_PRIVATE_DATA_FROM_DEV_CONFIG (This);
++  Attribute32 = 0;
++  Status      = UfsRwAttributes (
+              Private,
+-             Read,
++             TRUE,
+              AttrId,
+              Index,
+              Selector,
+              &Attribute32
+              );
+   if (!EFI_ERROR (Status)) {
+-    if (Read) {
+-      CopyMem (Attribute, &Attribute32, *AttrSize);
+-    }
++    CopyMem (Attribute, &Attribute32, *AttrSize);
+   } else {
+     *AttrSize = 0;
+     if (Status == EFI_TIMEOUT) {
+diff --git a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c
+index 14fc5e6..db59d3b 100644
+--- a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c
++++ b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThru.c
+@@ -16,7 +16,7 @@ UFS_PASS_THRU_PRIVATE_DATA  gUfsPassThruTemplate = {
+   NULL,                                                                                                                                   // Handle
+   {                               // ExtScsiPassThruMode
+     0xFFFFFFFF,
+-    EFI_EXT_SCSI_PASS_THRU_ATTRIBUTES_PHYSICAL | EFI_EXT_SCSI_PASS_THRU_ATTRIBUTES_LOGICAL | EFI_EXT_SCSI_PASS_THRU_ATTRIBUTES_NONBLOCKIO,
++    EFI_EXT_SCSI_PASS_THRU_ATTRIBUTES_PHYSICAL | EFI_EXT_SCSI_PASS_THRU_ATTRIBUTES_LOGICAL,
+     sizeof (UINTN)
+   },
+   {                               // ExtScsiPassThru
+@@ -218,7 +218,23 @@ UfsPassThruPassThru (
+     return EFI_INVALID_PARAMETER;
+   }
+ 
+-  Status = UfsExecScsiCmds (Private, UfsLun, Packet, Event);
++  // Camellia validation is synchronous and read-only. The controller-wide
++  // UTRCS completion bit must never be shared by concurrent requests.
++  if ((Packet->Cdb == NULL) || (Packet->CdbLength == 0)) {
++    return EFI_INVALID_PARAMETER;
++  }
++  switch (((UINT8 *)Packet->Cdb)[0]) {
++    case 0x00: case 0x03: case 0x12: case 0x1A: case 0x25:
++    case 0x28: case 0x5A: case 0x88: case 0x9E: case 0xA0:
++      break;
++    default:
++      return EFI_WRITE_PROTECTED;
++  }
++  if ((Packet->OutTransferLength != 0) ||
++      (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_BIDIRECTIONAL)) {
++    return EFI_WRITE_PROTECTED;
++  }
++  Status = UfsExecScsiCmds (Private, UfsLun, Packet, NULL);
+ 
+   return Status;
+ }
+@@ -788,6 +804,89 @@ UfsFinishDeviceInitialization (
+   }
+ }
+ 
++STATIC
++EFI_STATUS
++ReleaseRequestList (
++  IN EDKII_UFS_HOST_CONTROLLER_PROTOCOL  *UfsHc,
++  IN VOID                                *Buffer,
++  IN VOID                                *Mapping,
++  IN UINTN                               BufferSize
++  )
++{
++  EFI_STATUS  Status;
++
++  if (Mapping != NULL) {
++    Status = UfsHc->Unmap (UfsHc, Mapping);
++    if (EFI_ERROR (Status)) {
++      return Status;
++    }
++  }
++
++  if (Buffer != NULL) {
++    return UfsHc->FreeBuffer (UfsHc, EFI_SIZE_TO_PAGES (BufferSize), Buffer);
++  }
++
++  return EFI_SUCCESS;
++}
++
++// Called after the public protocols have been withdrawn or before publication.
++// Keep the exclusive binding if stop fails: another driver must not replace a
++// list that this controller could still be using.
++STATIC
++EFI_STATUS
++ReleaseUfsBinding (
++  IN EFI_DRIVER_BINDING_PROTOCOL   *This,
++  IN EFI_HANDLE                    Controller,
++  IN UFS_PASS_THRU_PRIVATE_DATA    *Private OPTIONAL
++  )
++{
++  EDKII_UFS_HOST_CONTROLLER_PROTOCOL  *UfsHc;
++  EFI_STATUS                          Status;
++
++  if (Private != NULL) {
++    UfsHc = Private->UfsHostController;
++    if (Private->TimerEvent != NULL) {
++      Status = gBS->CloseEvent (Private->TimerEvent);
++      if (EFI_ERROR (Status)) {
++        goto RetainBinding;
++      }
++
++      Private->TimerEvent = NULL;
++    }
++
++    // Before the first Mu list allocation the HCI may still belong to Linux.
++    if ((Private->UtpTmrlBase != NULL) || (Private->UtpTrlBase != NULL)) {
++      Status = UfsControllerStop (Private);
++      if (EFI_ERROR (Status)) {
++        goto RetainBinding;
++      }
++
++      Status = ReleaseRequestList (UfsHc, Private->UtpTmrlBase, Private->TmrlMapping, Private->Nutmrs * sizeof (UTP_TMRD));
++      if (EFI_ERROR (Status)) {
++        goto RetainBinding;
++      }
++
++      Status = ReleaseRequestList (UfsHc, Private->UtpTrlBase, Private->TrlMapping, Private->Nutrs * sizeof (UTP_TRD));
++      if (EFI_ERROR (Status)) {
++        goto RetainBinding;
++      }
++    }
++
++    FreePool (Private);
++  }
++
++  return gBS->CloseProtocol (
++                Controller,
++                &gEdkiiUfsHostControllerProtocolGuid,
++                This->DriverBindingHandle,
++                Controller
++                );
++
++RetainBinding:
++  DEBUG ((DEBUG_ERROR, "UFS teardown failed on %p; retaining binding and remaining buffers until reset: %r\n", Controller, Status));
++  return Status;
++}
++
+ /**
+   Starts a device controller or a bus controller.
+ 
+@@ -832,6 +931,7 @@ UfsPassThruDriverBindingStart (
+   )
+ {
+   EFI_STATUS                             Status;
++  EFI_STATUS                             CleanupStatus;
+   EDKII_UFS_HOST_CONTROLLER_PROTOCOL     *UfsHc;
+   UFS_PASS_THRU_PRIVATE_DATA             *Private;
+   UINTN                                  UfsHcBase;
+@@ -861,7 +961,7 @@ UfsPassThruDriverBindingStart (
+ 
+   if (EFI_ERROR (Status)) {
+     DEBUG ((DEBUG_ERROR, "Open Ufs Host Controller Protocol Error, Status = %r\n", Status));
+-    goto Error;
++    return Status;
+   }
+ 
+   //
+@@ -977,31 +1077,23 @@ UfsPassThruDriverBindingStart (
+          "Failure from platform driver during EdkiiUfsHcPostLinkStartup, Status = %r\n",
+          Status)
+         );
+-      return Status;
++      goto Error;
+     }
+   }
+ 
+-  // MU_CHANGE [BEGIN] - Install UFS Device Config Protocol before caching the device config
+-  Status = gBS->InstallMultipleProtocolInterfaces (
+-                  &Controller,
+-                  &gEfiUfsDeviceConfigProtocolGuid,
+-                  &(Private->UfsDevConfig),
+-                  NULL
+-                  );
+-  // MU_CHANGE [END]
+-
+   //
+   // Check if 8 common luns are active and set corresponding bit mask.
+   //
+-  UnitDescriptorSize = sizeof (UFS_UNIT_DESC);
+   for (Index = 0; Index < 8; Index++) {
++    ZeroMem (&UnitDescriptor, sizeof (UnitDescriptor));
++    UnitDescriptorSize = sizeof (UFS_UNIT_DESC);
+     Status = UfsRwDeviceDesc (Private, TRUE, UfsUnitDesc, (UINT8)Index, 0, &UnitDescriptor, &UnitDescriptorSize);
+     if (EFI_ERROR (Status)) {
+       DEBUG ((DEBUG_ERROR, "Failed to read unit descriptor, index = %X, status = %r\n", Index, Status));
+       continue;
+     }
+ 
+-    if (UnitDescriptor.LunEn == 0x1) {
++    if ((UnitDescriptorSize > OFFSET_OF (UFS_UNIT_DESC, LunEn)) && (UnitDescriptor.LunEn != 0)) {
+       DEBUG ((DEBUG_INFO, "UFS LUN %X is enabled\n", Index));
+       Private->Luns.BitMask |= (BIT0 << Index);
+     }
+@@ -1046,53 +1138,23 @@ UfsPassThruDriverBindingStart (
+     goto Error;
+   }
+ 
+-  // MU_CHANGE [BEGIN] - Install UFS Device Config Protocol before caching the device config
++  // LUN discovery uses the internal query functions. Publish both public
++  // interfaces together, after all resources they need are ready.
+   Status = gBS->InstallMultipleProtocolInterfaces (
+                   &Controller,
+                   &gEfiExtScsiPassThruProtocolGuid,
+                   &(Private->ExtScsiPassThru),
++                  &gEfiUfsDeviceConfigProtocolGuid,
++                  &(Private->UfsDevConfig),
+                   NULL
+                   );
+-  // MU_CHANGE [END]
+-  ASSERT_EFI_ERROR (Status);
+-
+-  return EFI_SUCCESS;
+-
+-Error:
+-  if (Private != NULL) {
+-    if (Private->TmrlMapping != NULL) {
+-      UfsHc->Unmap (UfsHc, Private->TmrlMapping);
+-    }
+-
+-    if (Private->UtpTmrlBase != NULL) {
+-      UfsHc->FreeBuffer (UfsHc, EFI_SIZE_TO_PAGES (Private->Nutmrs * sizeof (UTP_TMRD)), Private->UtpTmrlBase);
+-    }
+-
+-    if (Private->TrlMapping != NULL) {
+-      UfsHc->Unmap (UfsHc, Private->TrlMapping);
+-    }
+-
+-    if (Private->UtpTrlBase != NULL) {
+-      UfsHc->FreeBuffer (UfsHc, EFI_SIZE_TO_PAGES (Private->Nutrs * sizeof (UTP_TMRD)), Private->UtpTrlBase);
+-    }
+-
+-    if (Private->TimerEvent != NULL) {
+-      gBS->CloseEvent (Private->TimerEvent);
+-    }
+-
+-    FreePool (Private);
+-  }
+-
+-  if (UfsHc != NULL) {
+-    gBS->CloseProtocol (
+-           Controller,
+-           &gEdkiiUfsHostControllerProtocolGuid,
+-           This->DriverBindingHandle,
+-           Controller
+-           );
++  if (!EFI_ERROR (Status)) {
++    return EFI_SUCCESS;
+   }
+ 
+-  return Status;
++Error:
++  CleanupStatus = ReleaseUfsBinding (This, Controller, Private);
++  return EFI_ERROR (CleanupStatus) ? CleanupStatus : Status;
+ }
+ 
+ /**
+@@ -1133,10 +1195,6 @@ UfsPassThruDriverBindingStop (
+   EFI_STATUS                          Status;
+   UFS_PASS_THRU_PRIVATE_DATA          *Private;
+   EFI_EXT_SCSI_PASS_THRU_PROTOCOL     *ExtScsiPassThru;
+-  EDKII_UFS_HOST_CONTROLLER_PROTOCOL  *UfsHc;
+-  UFS_PASS_THRU_TRANS_REQ             *TransReq;
+-  LIST_ENTRY                          *Entry;
+-  LIST_ENTRY                          *NextEntry;
+ 
+   DEBUG ((DEBUG_INFO, "==UfsPassThru Stop== Controller Controller = %x\n", Controller));
+ 
+@@ -1154,24 +1212,10 @@ UfsPassThruDriverBindingStop (
+   }
+ 
+   Private = UFS_PASS_THRU_PRIVATE_DATA_FROM_THIS (ExtScsiPassThru);
+-  UfsHc   = Private->UfsHostController;
+-
+-  //
+-  // Cleanup the resources of I/O requests in the async I/O queue
+-  //
++  // Synchronous mode normally leaves an empty queue. An outstanding request
++  // must finish before its command or data buffers can be released.
+   if (!IsListEmpty (&Private->Queue)) {
+-    BASE_LIST_FOR_EACH_SAFE (Entry, NextEntry, &Private->Queue) {
+-      TransReq = UFS_PASS_THRU_TRANS_REQ_FROM_THIS (Entry);
+-
+-      //
+-      // TODO: Should find/add a proper host adapter return status for this
+-      // case.
+-      //
+-      TransReq->Packet->HostAdapterStatus =
+-        EFI_EXT_SCSI_STATUS_HOST_ADAPTER_PHASE_ERROR;
+-
+-      SignalCallerEvent (Private, TransReq);
+-    }
++    return EFI_NOT_READY;
+   }
+ 
+   Status = gBS->UninstallMultipleProtocolInterfaces (
+@@ -1184,48 +1228,10 @@ UfsPassThruDriverBindingStop (
+                   );
+ 
+   if (EFI_ERROR (Status)) {
+-    return EFI_DEVICE_ERROR;
+-  }
+-
+-  //
+-  // Stop Ufs Host Controller
+-  //
+-  Status = UfsControllerStop (Private);
+-  ASSERT_EFI_ERROR (Status);
+-
+-  if (Private->TmrlMapping != NULL) {
+-    UfsHc->Unmap (UfsHc, Private->TmrlMapping);
+-  }
+-
+-  if (Private->UtpTmrlBase != NULL) {
+-    UfsHc->FreeBuffer (UfsHc, EFI_SIZE_TO_PAGES (Private->Nutmrs * sizeof (UTP_TMRD)), Private->UtpTmrlBase);
+-  }
+-
+-  if (Private->TrlMapping != NULL) {
+-    UfsHc->Unmap (UfsHc, Private->TrlMapping);
+-  }
+-
+-  if (Private->UtpTrlBase != NULL) {
+-    UfsHc->FreeBuffer (UfsHc, EFI_SIZE_TO_PAGES (Private->Nutrs * sizeof (UTP_TMRD)), Private->UtpTrlBase);
+-  }
+-
+-  if (Private->TimerEvent != NULL) {
+-    gBS->CloseEvent (Private->TimerEvent);
++    return Status;
+   }
+ 
+-  FreePool (Private);
+-
+-  //
+-  // Close protocols opened by UfsPassThru controller driver
+-  //
+-  gBS->CloseProtocol (
+-         Controller,
+-         &gEdkiiUfsHostControllerProtocolGuid,
+-         This->DriverBindingHandle,
+-         Controller
+-         );
+-
+-  return Status;
++  return ReleaseUfsBinding (This, Controller, Private);
+ }
+ 
+ /**
+diff --git a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruHci.c b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruHci.c
+index c1b71ff..bfb444a 100644
+--- a/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruHci.c
++++ b/MdeModulePkg/Bus/Ufs/UfsPassThruDxe/UfsPassThruHci.c
+@@ -391,6 +391,7 @@ UfsInitUtpPrdt (
+ {
+   UINTN   PrdtIndex;
+   UINT32  RemainingLen;
++  UINT32  ChunkLen;
+   UINT8   *Remaining;
+   UINTN   PrdtNumber;
+ 
+@@ -406,16 +407,13 @@ UfsInitUtpPrdt (
+   PrdtNumber   = (UINTN)DivU64x32 ((UINT64)BufferSize + UFS_MAX_DATA_LEN_PER_PRD - 1, UFS_MAX_DATA_LEN_PER_PRD);
+ 
+   for (PrdtIndex = 0; PrdtIndex < PrdtNumber; PrdtIndex++) {
+-    if (RemainingLen < UFS_MAX_DATA_LEN_PER_PRD) {
+-      Prdt[PrdtIndex].DbCount = (UINT32)RemainingLen - 1;
+-    } else {
+-      Prdt[PrdtIndex].DbCount = UFS_MAX_DATA_LEN_PER_PRD - 1;
+-    }
++    ChunkLen                = MIN (RemainingLen, UFS_MAX_DATA_LEN_PER_PRD);
++    Prdt[PrdtIndex].DbCount = ChunkLen - 1;
+ 
+     Prdt[PrdtIndex].DbAddr  = (UINT32)RShiftU64 ((UINT64)(UINTN)Remaining, 2);
+     Prdt[PrdtIndex].DbAddrU = (UINT32)RShiftU64 ((UINT64)(UINTN)Remaining, 32);
+-    RemainingLen           -= UFS_MAX_DATA_LEN_PER_PRD;
+-    Remaining              += UFS_MAX_DATA_LEN_PER_PRD;
++    RemainingLen           -= ChunkLen;
++    Remaining              += ChunkLen;
+   }
+ 
+   return EFI_SUCCESS;
+@@ -485,6 +483,7 @@ UfsInitQueryRequestUpiu (
+   @param[in]  Trd               The pointer to the UTP Transfer Request Descriptor.
+   @param[out] CmdDescHost       A pointer to store the base system memory address of the allocated range.
+   @param[out] CmdDescMapping    A resulting value to pass to Unmap().
++  @param[out] DmaLength         DWORD-aligned length covered by the PRDT.
+ 
+   @retval EFI_SUCCESS           The creation succeed.
+   @retval EFI_DEVICE_ERROR      The creation failed.
+@@ -498,7 +497,8 @@ UfsCreateScsiCommandDesc (
+   IN     EFI_EXT_SCSI_PASS_THRU_SCSI_REQUEST_PACKET  *Packet,
+   IN     UTP_TRD                                     *Trd,
+   OUT VOID                                           **CmdDescHost,
+-  OUT VOID                                           **CmdDescMapping
++  OUT VOID                                           **CmdDescMapping,
++  OUT UINT32                                         *DmaLength
+   )
+ {
+   UINTN                 TotalLen;
+@@ -511,19 +511,44 @@ UfsCreateScsiCommandDesc (
+ 
+   ASSERT ((Private != NULL) && (Packet != NULL) && (Trd != NULL));
+ 
++  if ((Packet->Cdb == NULL) || (Packet->CdbLength == 0) ||
++      (Packet->CdbLength > sizeof (CommandUpiu->Cdb)) ||
++      ((Packet->SenseDataLength != 0) && (Packet->SenseData == NULL))) {
++    return EFI_INVALID_PARAMETER;
++  }
++
+   if (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ) {
++    if ((Packet->OutTransferLength != 0) ||
++        ((Packet->InTransferLength != 0) && (Packet->InDataBuffer == NULL))) {
++      return EFI_INVALID_PARAMETER;
++    }
++
+     DataLen       = Packet->InTransferLength;
+     DataDirection = UfsDataIn;
+-  } else {
++  } else if (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_WRITE) {
++    if ((Packet->InTransferLength != 0) ||
++        ((Packet->OutTransferLength != 0) && (Packet->OutDataBuffer == NULL))) {
++      return EFI_INVALID_PARAMETER;
++    }
++
+     DataLen       = Packet->OutTransferLength;
+     DataDirection = UfsDataOut;
++  } else {
++    return EFI_INVALID_PARAMETER;
+   }
+ 
+   if (DataLen == 0) {
+     DataDirection = UfsNoData;
+   }
+ 
+-  PrdtNumber = (UINTN)DivU64x32 ((UINT64)DataLen + UFS_MAX_DATA_LEN_PER_PRD - 1, UFS_MAX_DATA_LEN_PER_PRD);
++  if (DataLen > MAX_UINT32 - 3) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  // The UPIU contains the caller's byte count. Both the DMA mapping and
++  // the PRDT cover the same DWORD-aligned count, including any padding.
++  *DmaLength = (DataLen + 3U) & ~3U;
++  PrdtNumber = (UINTN)DivU64x32 ((UINT64)*DmaLength + UFS_MAX_DATA_LEN_PER_PRD - 1, UFS_MAX_DATA_LEN_PER_PRD);
+ 
+   TotalLen = ROUNDUP8 (sizeof (UTP_COMMAND_UPIU)) + ROUNDUP8 (sizeof (UTP_RESPONSE_UPIU)) + PrdtNumber * sizeof (UTP_TR_PRD);
+ 
+@@ -775,6 +800,12 @@ UfsStartExecCmd (
+     }
+   }
+ 
++  // Serialized Camellia test: clear stale W1C completion before submission.
++  Status = UfsMmioWrite32 (Private, UFS_HC_IS_OFFSET, BIT0);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++  MemoryFence ();
+   Status = UfsMmioWrite32 (Private, UFS_HC_UTRLDBR_OFFSET, BIT0 << Slot);
+   if (EFI_ERROR (Status)) {
+     return Status;
+@@ -783,6 +814,38 @@ UfsStartExecCmd (
+   return EFI_SUCCESS;
+ }
+ 
++// Only valid while this board's PassThru is strictly synchronous.
++STATIC
++EFI_STATUS
++UfsWaitSyncCompletion (
++  IN UFS_PASS_THRU_PRIVATE_DATA *Private,
++  IN UINT8 Slot,
++  IN UINT64 Timeout
++  )
++{
++  EFI_STATUS Status;
++  EFI_STATUS StopStatus;
++
++  Status = UfsWaitMemSet (Private, UFS_HC_IS_OFFSET, BIT0, BIT0, Timeout);
++  if (!EFI_ERROR (Status)) {
++    Status = UfsWaitMemSet (Private, UFS_HC_UTRLDBR_OFFSET, BIT0 << Slot, 0, Timeout);
++  }
++  if (EFI_ERROR (Status)) {
++    // A timeout must not free/reuse buffers while the HCI can still DMA.
++    // Disable it and confirm HCE=0 before the normal cleanup paths run.
++    StopStatus = UfsMmioWrite32 (Private, UFS_HC_ENABLE_OFFSET, 0);
++    if (!EFI_ERROR (StopStatus)) {
++      StopStatus = UfsWaitMemSet (Private, UFS_HC_ENABLE_OFFSET, BIT0, 0, UFS_TIMEOUT);
++    }
++    if (EFI_ERROR (StopStatus)) {
++      DEBUG ((DEBUG_ERROR, "UFS cannot quiesce DMA after timeout: %r\n", StopStatus));
++      CpuDeadLoop ();
++    }
++  }
++  MemoryFence ();
++  return Status;
++}
++
+ /**
+   Stop specified slot in transfer list of a UFS device.
+ 
+@@ -938,17 +1001,20 @@ UfsSendDmRequestRetry (
+   //
+   // Start to execute the transfer request.
+   //
+-  UfsStartExecCmd (Private, Slot);
++  Status = UfsStartExecCmd (Private, Slot);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
+ 
+   //
+   // Wait for the completion of the transfer request.
+   //
+-  Status = UfsWaitMemSet (Private, UFS_HC_UTRLDBR_OFFSET, BIT0, 0, Packet->Timeout);
++  Status = UfsWaitSyncCompletion (Private, Slot, Packet->Timeout);
+   if (EFI_ERROR (Status)) {
+     goto Exit;
+   }
+ 
+-  if ((Trd->Ocs != 0) || (QueryResp->QueryResp != UfsUtpQueryResponseSuccess)) {
++  if ((QueryResp->TransCode != 0x36) || (Trd->Ocs != 0) || (QueryResp->QueryResp != UfsUtpQueryResponseSuccess)) {
+     DEBUG ((DEBUG_ERROR, "Failed to send query request, OCS = %X, QueryResp = %X\n", Trd->Ocs, QueryResp->QueryResp));
+     DumpQueryResponseResult (QueryResp->QueryResp);
+ 
+@@ -1292,17 +1358,20 @@ UfsExecNopCmds (
+   //
+   // Start to execute the transfer request.
+   //
+-  UfsStartExecCmd (Private, Slot);
++  Status = UfsStartExecCmd (Private, Slot);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
+ 
+   //
+   // Wait for the completion of the transfer request.
+   //
+-  Status = UfsWaitMemSet (Private, UFS_HC_UTRLDBR_OFFSET, BIT0 << Slot, 0, UFS_TIMEOUT);
++  Status = UfsWaitSyncCompletion (Private, Slot, UFS_TIMEOUT);
+   if (EFI_ERROR (Status)) {
+     goto Exit;
+   }
+ 
+-  if (NopInUpiu->Resp != 0) {
++  if ((NopInUpiu->TransCode != 0x20) || (Trd->Ocs != 0) || (NopInUpiu->Resp != 0)) {
+     Status = EFI_DEVICE_ERROR;
+   } else {
+     Status = EFI_SUCCESS;
+@@ -1370,6 +1439,7 @@ UfsReconcileDataTransferBuffer (
+ 
+   @param[in]      Private   Pointer to the UFS_PASS_THRU_PRIVATE_DATA
+   @param[in, out] TransReq  Pointer to the transfer request
++  @param[in]      DmaLength DWORD-aligned length used to allocate the PRDT.
+ 
+   @retval EFI_DEVICE_ERROR  Failed to prepare buffer for transfer
+   @retval EFI_SUCCESS       Buffer ready for transfer
+@@ -1377,7 +1447,8 @@ UfsReconcileDataTransferBuffer (
+ EFI_STATUS
+ UfsPrepareDataTransferBuffer (
+   IN     UFS_PASS_THRU_PRIVATE_DATA  *Private,
+-  IN OUT UFS_PASS_THRU_TRANS_REQ     *TransReq
++  IN OUT UFS_PASS_THRU_TRANS_REQ     *TransReq,
++  IN     UINT32                      DmaLength
+   )
+ {
+   EFI_STATUS                           Status;
+@@ -1388,73 +1459,63 @@ UfsPrepareDataTransferBuffer (
+   EDKII_UFS_HOST_CONTROLLER_OPERATION  Flag;
+   UTP_TR_PRD                           *PrdtBase;
+ 
+-  DataBufPhyAddr = 0;
+-  DataBuf        = NULL;
++  if (DmaLength == 0) {
++    return EFI_SUCCESS;
++  }
+ 
+-  //
+-  // For unaligned data transfers we allocate auxiliary DWORD aligned memory pool.
+-  // When command is finished auxiliary memory pool is copied into actual user memory.
+-  // This is requiered to assure data transfer safety(DWORD alignment required by UFS spec.)
+-  //
+   if (TransReq->Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ) {
+-    if (((UINTN)TransReq->Packet->InDataBuffer % 4 != 0) || (TransReq->Packet->InTransferLength % 4 != 0)) {
+-      DataLen = TransReq->Packet->InTransferLength + (4 - (TransReq->Packet->InTransferLength % 4));
+-      DataBuf = AllocateAlignedPages (EFI_SIZE_TO_PAGES (DataLen), 4);
+-      if (DataBuf == NULL) {
+-        return EFI_DEVICE_ERROR;
+-      }
++    DataLen = TransReq->Packet->InTransferLength;
++    DataBuf = TransReq->Packet->InDataBuffer;
++    Flag    = EdkiiUfsHcOperationBusMasterWrite;
++  } else {
++    DataLen = TransReq->Packet->OutTransferLength;
++    DataBuf = TransReq->Packet->OutDataBuffer;
++    Flag    = EdkiiUfsHcOperationBusMasterRead;
++  }
+ 
+-      ZeroMem (DataBuf, DataLen);
+-      TransReq->AlignedDataBuf     = DataBuf;
+-      TransReq->AlignedDataBufSize = DataLen;
+-    } else {
+-      DataLen = TransReq->Packet->InTransferLength;
+-      DataBuf = TransReq->Packet->InDataBuffer;
++  if ((((UINTN)DataBuf & 3) != 0) || (DataLen != DmaLength)) {
++    TransReq->AlignedDataBuf = AllocateAlignedPages (EFI_SIZE_TO_PAGES (DmaLength), 4);
++    if (TransReq->AlignedDataBuf == NULL) {
++      return EFI_OUT_OF_RESOURCES;
+     }
+ 
+-    Flag = EdkiiUfsHcOperationBusMasterWrite;
+-  } else {
+-    if (((UINTN)TransReq->Packet->OutDataBuffer % 4 != 0) || (TransReq->Packet->OutTransferLength % 4 != 0)) {
+-      DataLen = TransReq->Packet->OutTransferLength + (4 - (TransReq->Packet->OutTransferLength % 4));
+-      DataBuf = AllocateAlignedPages (EFI_SIZE_TO_PAGES (DataLen), 4);
+-      if (DataBuf == NULL) {
+-        return EFI_DEVICE_ERROR;
+-      }
++    TransReq->AlignedDataBufSize = DmaLength;
++    ZeroMem (TransReq->AlignedDataBuf, DmaLength);
++    if (Flag == EdkiiUfsHcOperationBusMasterRead) {
++      CopyMem (TransReq->AlignedDataBuf, DataBuf, DataLen);
++    }
+ 
+-      CopyMem (DataBuf, TransReq->Packet->OutDataBuffer, TransReq->Packet->OutTransferLength);
+-      TransReq->AlignedDataBuf     = DataBuf;
+-      TransReq->AlignedDataBufSize = DataLen;
+-    } else {
+-      DataLen = TransReq->Packet->OutTransferLength;
+-      DataBuf = TransReq->Packet->OutDataBuffer;
++    DataBuf = TransReq->AlignedDataBuf;
++  }
++
++  MapLength = DmaLength;
++  Status    = Private->UfsHostController->Map (
++                                            Private->UfsHostController,
++                                            Flag,
++                                            DataBuf,
++                                            &MapLength,
++                                            &DataBufPhyAddr,
++                                            &TransReq->DataBufMapping
++                                            );
++  if (!EFI_ERROR (Status) &&
++      ((MapLength != DmaLength) || ((DataBufPhyAddr & 3) != 0))) {
++    // Release even a partial mapping before its backing buffer is freed.
++    if (TransReq->DataBufMapping != NULL) {
++      Private->UfsHostController->Unmap (Private->UfsHostController, TransReq->DataBufMapping);
++      TransReq->DataBufMapping = NULL;
+     }
+ 
+-    Flag = EdkiiUfsHcOperationBusMasterRead;
++    Status = EFI_DEVICE_ERROR;
+   }
+ 
+-  if (DataLen != 0) {
+-    MapLength = DataLen;
+-    Status    = Private->UfsHostController->Map (
+-                                              Private->UfsHostController,
+-                                              Flag,
+-                                              DataBuf,
+-                                              &MapLength,
+-                                              &DataBufPhyAddr,
+-                                              &TransReq->DataBufMapping
+-                                              );
+-
+-    if (EFI_ERROR (Status) || (DataLen != MapLength)) {
+-      if (TransReq->AlignedDataBuf != NULL) {
+-        //
+-        // Wipe out the transfer buffer in case it contains sensitive data.
+-        //
+-        ZeroMem (TransReq->AlignedDataBuf, TransReq->AlignedDataBufSize);
+-        FreeAlignedPages (TransReq->AlignedDataBuf, EFI_SIZE_TO_PAGES (TransReq->AlignedDataBufSize));
+-        TransReq->AlignedDataBuf = NULL;
+-      }
+-
+-      return EFI_DEVICE_ERROR;
++  if (EFI_ERROR (Status)) {
++    if (TransReq->AlignedDataBuf != NULL) {
++      ZeroMem (TransReq->AlignedDataBuf, DmaLength);
++      FreeAlignedPages (TransReq->AlignedDataBuf, EFI_SIZE_TO_PAGES (DmaLength));
++      TransReq->AlignedDataBuf = NULL;
+     }
++
++    return Status;
+   }
+ 
+   //
+@@ -1462,7 +1523,7 @@ UfsPrepareDataTransferBuffer (
+   //
+   PrdtBase = (UTP_TR_PRD *)((UINT8 *)TransReq->CmdDescHost + ROUNDUP8 (sizeof (UTP_COMMAND_UPIU)) + ROUNDUP8 (sizeof (UTP_RESPONSE_UPIU)));
+   ASSERT (PrdtBase != NULL);
+-  UfsInitUtpPrdt (PrdtBase, (VOID *)(UINTN)DataBufPhyAddr, DataLen);
++  UfsInitUtpPrdt (PrdtBase, (VOID *)(UINTN)DataBufPhyAddr, DmaLength);
+ 
+   return EFI_SUCCESS;
+ }
+@@ -1502,7 +1563,11 @@ UfsExecScsiCmds (
+   EFI_STATUS                          Status;
+   UTP_RESPONSE_UPIU                   *Response;
+   UINT16                              SenseDataLen;
++  UINT16                              DataSegLen;
+   UINT32                              ResTranCount;
++  UINT32                              DmaLength;
++  UINT32                              Requested;
++  UINT8                               ExpectedTag;
+   EFI_TPL                             OldTpl;
+   UFS_PASS_THRU_TRANS_REQ             *TransReq;
+   EDKII_UFS_HOST_CONTROLLER_PROTOCOL  *UfsHc;
+@@ -1522,7 +1587,7 @@ UfsExecScsiCmds (
+   //
+   Status = UfsFindAvailableSlotInTrl (Private, &TransReq->Slot);
+   if (EFI_ERROR (Status)) {
+-    return Status;
++    goto FreeRequest;
+   }
+ 
+   TransReq->Trd = ((UTP_TRD *)Private->UtpTrlBase) + TransReq->Slot;
+@@ -1536,15 +1601,17 @@ UfsExecScsiCmds (
+              Packet,
+              TransReq->Trd,
+              &TransReq->CmdDescHost,
+-             &TransReq->CmdDescMapping
++             &TransReq->CmdDescMapping,
++             &DmaLength
+              );
+   if (EFI_ERROR (Status)) {
+-    return Status;
++    goto FreeRequest;
+   }
+ 
++  ExpectedTag           = ((UTP_COMMAND_UPIU *)TransReq->CmdDescHost)->TaskTag;
+   TransReq->CmdDescSize = TransReq->Trd->PrdtO * sizeof (UINT32) + TransReq->Trd->PrdtL * sizeof (UTP_TR_PRD);
+ 
+-  Status = UfsPrepareDataTransferBuffer (Private, TransReq);
++  Status = UfsPrepareDataTransferBuffer (Private, TransReq, DmaLength);
+   if (EFI_ERROR (Status)) {
+     goto Exit1;
+   }
+@@ -1562,7 +1629,10 @@ UfsExecScsiCmds (
+   //
+   // Start to execute the transfer request.
+   //
+-  UfsStartExecCmd (Private, TransReq->Slot);
++  Status = UfsStartExecCmd (Private, TransReq->Slot);
++  if (EFI_ERROR (Status)) {
++    goto Exit;
++  }
+ 
+   //
+   // Immediately return for async I/O.
+@@ -1574,60 +1644,64 @@ UfsExecScsiCmds (
+   //
+   // Wait for the completion of the transfer request.
+   //
+-  Status = UfsWaitMemSet (Private, UFS_HC_UTRLDBR_OFFSET, BIT0 << TransReq->Slot, 0, Packet->Timeout);
++  Status = UfsWaitSyncCompletion (Private, TransReq->Slot, Packet->Timeout);
+   if (EFI_ERROR (Status)) {
+     goto Exit;
+   }
+ 
+-  //
+-  // Get sense data if exists
+-  //
+-  Response = (UTP_RESPONSE_UPIU *)((UINT8 *)TransReq->CmdDescHost + TransReq->Trd->RuO * sizeof (UINT32));
+-  ASSERT (Response != NULL);
+-  SenseDataLen = Response->SenseDataLen;
+-  SwapLittleEndianToBigEndian ((UINT8 *)&SenseDataLen, sizeof (UINT16));
++  // Check ownership and completion before interpreting the response payload.
++  Response = (UTP_RESPONSE_UPIU *)((UINT8 *)TransReq->CmdDescHost + ROUNDUP8 (sizeof (UTP_COMMAND_UPIU)));
++  if ((TransReq->Trd->Ocs != 0) || (Response->TransCode != 0x21) ||
++      (Response->TaskTag != ExpectedTag) || (Response->Response != 0) ||
++      (Response->EhsLen != 0) || ((Response->Flags & BIT6) != 0)) {
++    Status = EFI_DEVICE_ERROR;
++    goto Exit;
++  }
+ 
+-  if ((Packet->SenseDataLength != 0) && (Packet->SenseData != NULL)) {
+-    //
+-    // Make sure the hardware device does not return more data than expected.
+-    //
+-    if (SenseDataLen <= Packet->SenseDataLength) {
+-      CopyMem (Packet->SenseData, Response->SenseData, SenseDataLen);
+-      Packet->SenseDataLength = (UINT8)SenseDataLen;
+-    } else {
+-      Packet->SenseDataLength = 0;
++  Requested = (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ) ?
++              Packet->InTransferLength : Packet->OutTransferLength;
++  ResTranCount = 0;
++  if ((Response->Flags & BIT5) != 0) {
++    ResTranCount = SwapBytes32 (Response->ResTranCount);
++    if (ResTranCount > Requested) {
++      Status = EFI_DEVICE_ERROR;
++      goto Exit;
+     }
+   }
+ 
+-  //
+-  // Check the transfer request result.
+-  //
+-  Packet->TargetStatus = Response->Status;
+-  if (Response->Response != 0) {
+-    DEBUG ((DEBUG_ERROR, "UfsExecScsiCmds() fails with Target Failure\n"));
+-    Status = EFI_DEVICE_ERROR;
+-    goto Exit;
++  DataSegLen   = SwapBytes16 (Response->DataSegLen);
++  SenseDataLen = 0;
++  if (DataSegLen != 0) {
++    SenseDataLen = SwapBytes16 (Response->SenseDataLen);
++    if ((DataSegLen < sizeof (Response->SenseDataLen)) ||
++        (DataSegLen > sizeof (Response->SenseDataLen) + sizeof (Response->SenseData)) ||
++        (SenseDataLen > DataSegLen - sizeof (Response->SenseDataLen))) {
++      Status = EFI_DEVICE_ERROR;
++      goto Exit;
++    }
+   }
+ 
+-  if (TransReq->Trd->Ocs == 0) {
+-    if (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ) {
+-      if ((Response->Flags & BIT5) == BIT5) {
+-        ResTranCount = Response->ResTranCount;
+-        SwapLittleEndianToBigEndian ((UINT8 *)&ResTranCount, sizeof (UINT32));
+-        Packet->InTransferLength -= ResTranCount;
+-      }
+-    } else {
+-      if ((Response->Flags & BIT5) == BIT5) {
+-        ResTranCount = Response->ResTranCount;
+-        SwapLittleEndianToBigEndian ((UINT8 *)&ResTranCount, sizeof (UINT32));
+-        Packet->OutTransferLength -= ResTranCount;
+-      }
+-    }
++  SenseDataLen = MIN (SenseDataLen, Packet->SenseDataLength);
++  if (SenseDataLen != 0) {
++    CopyMem (Packet->SenseData, Response->SenseData, SenseDataLen);
++  }
++
++  Packet->SenseDataLength = (UINT8)SenseDataLen;
++  Packet->TargetStatus    = Response->Status;
++  if (Packet->DataDirection == EFI_EXT_SCSI_DATA_DIRECTION_READ) {
++    Packet->InTransferLength = Requested - ResTranCount;
+   } else {
+-    Status = EFI_DEVICE_ERROR;
++    Packet->OutTransferLength = Requested - ResTranCount;
+   }
+ 
+ Exit:
++  if (EFI_ERROR (Status)) {
++    // No validated count is available to copy out of an alignment buffer.
++    Packet->InTransferLength  = 0;
++    Packet->OutTransferLength = 0;
++    Packet->SenseDataLength   = 0;
++  }
++
+   UfsHc->Flush (UfsHc);
+ 
+   UfsStopExecCmd (Private, TransReq->Slot);
+@@ -1643,9 +1717,8 @@ Exit1:
+     UfsHc->FreeBuffer (UfsHc, EFI_SIZE_TO_PAGES (TransReq->CmdDescSize), TransReq->CmdDescHost);
+   }
+ 
+-  if (TransReq != NULL) {
+-    FreePool (TransReq);
+-  }
++FreeRequest:
++  FreePool (TransReq);
+ 
+   return Status;
+ }
+@@ -1668,6 +1741,14 @@ UfsExecUicCommands (
+ {
+   EFI_STATUS  Status;
+   UINT32      Data;
++  UINT32      Arg2;
++  UINT32      Arg3;
++
++  // Acquire the UIC command registers before touching any argument.
++  Status = UfsWaitMemSet (Private, UFS_HC_STATUS_OFFSET, UFS_HC_HCS_UCRDY, UFS_HC_HCS_UCRDY, UFS_TIMEOUT);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
+ 
+   Status = UfsMmioRead32 (Private, UFS_HC_IS_OFFSET, &Data);
+   if (EFI_ERROR (Status)) {
+@@ -1676,9 +1757,9 @@ UfsExecUicCommands (
+ 
+   if ((Data & UFS_HC_IS_UCCS) == UFS_HC_IS_UCCS) {
+     //
+-    // Clear IS.BIT10 UIC Command Completion Status (UCCS) at first.
++    // IS is write-one-to-clear. Acknowledge only the old UIC completion.
+     //
+-    Status = UfsMmioWrite32 (Private, UFS_HC_IS_OFFSET, Data);
++    Status = UfsMmioWrite32 (Private, UFS_HC_IS_OFFSET, UFS_HC_IS_UCCS);
+     if (EFI_ERROR (Status)) {
+       return Status;
+     }
+@@ -1704,14 +1785,6 @@ UfsExecUicCommands (
+     return Status;
+   }
+ 
+-  //
+-  // Host software shall only set the UICCMD if HCS.UCRDY is set to 1.
+-  //
+-  Status = UfsWaitMemSet (Private, UFS_HC_STATUS_OFFSET, UFS_HC_HCS_UCRDY, UFS_HC_HCS_UCRDY, UFS_TIMEOUT);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
+-  }
+-
+   Status = UfsMmioWrite32 (Private, UFS_HC_UIC_CMD_OFFSET, UicCommand->Opcode);
+   if (EFI_ERROR (Status)) {
+     return Status;
+@@ -1727,17 +1800,20 @@ UfsExecUicCommands (
+   }
+ 
+   if (UicCommand->Opcode != UfsUicDmeReset) {
+-    Status = UfsMmioRead32 (Private, UFS_HC_UCMD_ARG2_OFFSET, &UicCommand->Arg2);
++    Status = UfsMmioRead32 (Private, UFS_HC_UCMD_ARG2_OFFSET, &Arg2);
+     if (EFI_ERROR (Status)) {
+       return Status;
+     }
+ 
+-    Status = UfsMmioRead32 (Private, UFS_HC_UCMD_ARG3_OFFSET, &UicCommand->Arg3);
++    Status = UfsMmioRead32 (Private, UFS_HC_UCMD_ARG3_OFFSET, &Arg3);
+     if (EFI_ERROR (Status)) {
+       return Status;
+     }
+ 
+-    if ((UicCommand->Arg2 & 0xFF) != 0) {
++    // Publish a completed response only after both result registers were read.
++    UicCommand->Arg2 = Arg2;
++    UicCommand->Arg3 = Arg3;
++    if ((Arg2 & 0xFF) != 0) {
+       DEBUG_CODE_BEGIN ();
+       DumpUicCmdExecResult ((UINT8)UicCommand->Opcode, (UINT8)(UicCommand->Arg2 & 0xFF));
+       DEBUG_CODE_END ();
+@@ -1892,7 +1968,7 @@ UfsEnableHostController (
+       //
+       Status = UfsWaitMemSet (Private, UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, 0, UFS_TIMEOUT);
+       if (EFI_ERROR (Status)) {
+-        return EFI_DEVICE_ERROR;
++        return Status;
+       }
+     }
+ 
+@@ -1903,6 +1979,11 @@ UfsEnableHostController (
+     if (EFI_ERROR (Status)) {
+       return Status;
+     }
++
++    // Camellia: HCE initialization may transition 1 -> 0 -> 1. Do not
++    // mistake the software-written 1 for completion. MediaTek's Linux
++    // HCE notification selects a 600 us delay before polling HCE.
++    MicroSecondDelay (600);
+   }
+ 
+   //
+@@ -1910,7 +1991,7 @@ UfsEnableHostController (
+   //
+   Status = UfsWaitMemSet (Private, UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, UFS_HC_HCE_EN, UFS_TIMEOUT);
+   if (EFI_ERROR (Status)) {
+-    return EFI_DEVICE_ERROR;
++    return Status;
+   }
+ 
+   if ((mUfsHcPlatform != NULL) && (mUfsHcPlatform->Callback != NULL)) {
+@@ -1930,8 +2011,9 @@ UfsEnableHostController (
+   @param[in] Private                 The pointer to the UFS_PASS_THRU_PRIVATE_DATA data structure.
+ 
+   @retval EFI_SUCCESS                The UFS device detection was executed successfully.
+-  @retval EFI_NOT_FOUND              Not found a UFS device attached.
+-  @retval EFI_DEVICE_ERROR           A device error occurred while detecting the UFS device.
++  @retval EFI_TIMEOUT                The command timed out or the device presence bit did not assert.
++  @retval EFI_DEVICE_ERROR           The controller rejected link startup.
++  @retval Others                     Platform or register access failed.
+ 
+ **/
+ EFI_STATUS
+@@ -1939,53 +2021,62 @@ UfsDeviceDetection (
+   IN  UFS_PASS_THRU_PRIVATE_DATA  *Private
+   )
+ {
+-  UINTN              Retry;
++  UINTN              Attempt;
+   EFI_STATUS         Status;
+-  UINT32             Data;
+   EDKII_UIC_COMMAND  LinkStartupCommand;
+ 
+-  if ((mUfsHcPlatform != NULL) && (mUfsHcPlatform->Callback != NULL)) {
+-    Status = mUfsHcPlatform->Callback (Private->Handle, EdkiiUfsHcPreLinkStartup, &Private->UfsHcDriverInterface);
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((DEBUG_ERROR, "Failure from platform driver during EdkiiUfsHcPreLinkStartup, Status = %r\n", Status));
+-      return Status;
++  for (Attempt = 0; Attempt < 3; Attempt++) {
++    if (Attempt > 0) {
++      // No UTP request lists are active yet. Re-enable HCE before retrying.
++      Status = UfsEnableHostController (Private);
++      if (EFI_ERROR (Status)) {
++        return Status;
++      }
+     }
+-  }
+ 
+-  if ((mUfsHcPlatform != NULL) && (mUfsHcPlatform->Version >= 3) && mUfsHcPlatform->SkipLinkStartup) {
+-    return EFI_SUCCESS;
+-  }
++    if ((mUfsHcPlatform != NULL) && (mUfsHcPlatform->Callback != NULL)) {
++      Status = mUfsHcPlatform->Callback (Private->Handle, EdkiiUfsHcPreLinkStartup, &Private->UfsHcDriverInterface);
++      if (EFI_ERROR (Status)) {
++        return Status;
++      }
++    }
++
++    if ((Attempt == 0) && (mUfsHcPlatform != NULL) &&
++        (mUfsHcPlatform->Version >= 3) && mUfsHcPlatform->SkipLinkStartup)
++    {
++      return EFI_SUCCESS;
++    }
+ 
+-  //
+-  // Start UFS device detection.
+-  // Try up to 3 times for establishing data link with device.
+-  //
+-  for (Retry = 0; Retry < 3; Retry++) {
+     LinkStartupCommand.Opcode = UfsUicDmeLinkStartup;
+     LinkStartupCommand.Arg1   = 0;
+     LinkStartupCommand.Arg2   = 0;
+     LinkStartupCommand.Arg3   = 0;
+     Status                    = UfsExecUicCommands (Private, &LinkStartupCommand);
+-    if (EFI_ERROR (Status)) {
+-      return EFI_DEVICE_ERROR;
+-    }
+-
+-    Status = UfsMmioRead32 (Private, UFS_HC_STATUS_OFFSET, &Data);
+-    if (EFI_ERROR (Status)) {
+-      return EFI_DEVICE_ERROR;
++    if (!EFI_ERROR (Status)) {
++      // ULSS is a latched event. HCS.DP gives the current device presence.
++      Status = UfsWaitMemSet (Private, UFS_HC_STATUS_OFFSET, UFS_HC_HCS_DP, UFS_HC_HCS_DP, UFS_TIMEOUT);
+     }
+ 
+-    if ((Data & UFS_HC_HCS_DP) == 0) {
+-      Status = UfsWaitMemSet (Private, UFS_HC_IS_OFFSET, UFS_HC_IS_ULSS, UFS_HC_IS_ULSS, UFS_TIMEOUT);
+-      if (EFI_ERROR (Status)) {
+-        return EFI_DEVICE_ERROR;
++    if (!EFI_ERROR (Status)) {
++      if ((mUfsHcPlatform != NULL) && (mUfsHcPlatform->Version >= 4) &&
++          mUfsHcPlatform->NotifyLinkReady && (mUfsHcPlatform->Callback != NULL))
++      {
++        return mUfsHcPlatform->Callback (Private->Handle, EdkiiUfsHcLinkReady, &Private->UfsHcDriverInterface);
+       }
+-    } else {
++
+       return EFI_SUCCESS;
+     }
++
++    // Only a timeout or a completed DME rejection warrants another attempt.
++    // On a register access error the command's input ARG2 remains zero.
++    if ((Status != EFI_TIMEOUT) &&
++        ((Status != EFI_DEVICE_ERROR) || ((LinkStartupCommand.Arg2 & 0xFF) == 0)))
++    {
++      return Status;
++    }
+   }
+ 
+-  return EFI_NOT_FOUND;
++  return Status;
+ }
+ 
+ /**
+@@ -2024,6 +2115,10 @@ UfsInitTaskManagementRequestList (
+     return Status;
+   }
+ 
++  Private->UtpTmrlBase = CmdDescHost;
++  Private->Nutmrs      = Nutmrs;
++  Private->TmrlMapping = CmdDescMapping;
++
+   //
+   // Program the UTP Task Management Request List Base Address and UTP Task Management
+   // Request List Base Address with a 64-bit address allocated at step 6.
+@@ -2038,10 +2133,6 @@ UfsInitTaskManagementRequestList (
+     return Status;
+   }
+ 
+-  Private->UtpTmrlBase = CmdDescHost;
+-  Private->Nutmrs      = Nutmrs;
+-  Private->TmrlMapping = CmdDescMapping;
+-
+   //
+   // Enable the UTP Task Management Request List by setting the UTP Task Management
+   // Request List RunStop Register (UTMRLRSR) to '1'.
+@@ -2090,6 +2181,10 @@ UfsInitTransferRequestList (
+     return Status;
+   }
+ 
++  Private->UtpTrlBase = CmdDescHost;
++  Private->Nutrs      = Nutrs;
++  Private->TrlMapping = CmdDescMapping;
++
+   //
+   // Program the UTP Transfer Request List Base Address and UTP Transfer Request List
+   // Base Address with a 64-bit address allocated at step 8.
+@@ -2104,10 +2199,6 @@ UfsInitTransferRequestList (
+     return Status;
+   }
+ 
+-  Private->UtpTrlBase = CmdDescHost;
+-  Private->Nutrs      = Nutrs;
+-  Private->TrlMapping = CmdDescMapping;
+-
+   //
+   // Enable the UTP Transfer Request List by setting the UTP Transfer Request List
+   // RunStop Register (UTRLRSR) to '1'.
+@@ -2181,33 +2272,32 @@ UfsControllerStop (
+   EFI_STATUS  Status;
+   UINT32      Data;
+ 
+-  //
+-  // Enable the UTP Task Management Request List by setting the UTP Task Management
+-  // Request List RunStop Register (UTMRLRSR) to '1'.
+-  //
+-  Status = UfsMmioWrite32 (Private, UFS_HC_UTMRLRSR_OFFSET, 0);
++  Status = UfsMmioRead32 (Private, UFS_HC_ENABLE_OFFSET, &Data);
+   if (EFI_ERROR (Status)) {
+     return Status;
+   }
+ 
+-  //
+-  // Enable the UTP Transfer Request List by setting the UTP Transfer Request List
+-  // RunStop Register (UTRLRSR) to '1'.
+-  //
+-  Status = UfsMmioWrite32 (Private, UFS_HC_UTRLRSR_OFFSET, 0);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
++  // A timed-out synchronous transfer can already have disabled the HCI.
++  if ((Data & UFS_HC_HCE_EN) == 0) {
++    MemoryFence ();
++    return EFI_SUCCESS;
+   }
+ 
+-  //
+-  // Write a 0 to the HCE register in order to disable the host controller.
+-  //
+-  Status = UfsMmioRead32 (Private, UFS_HC_ENABLE_OFFSET, &Data);
+-  if (EFI_ERROR (Status)) {
+-    return Status;
++  // Stop the lists we allocated. Disabling HCE also stops DMA if a list
++  // stop was rejected; only confirmed HCE=0 permits freeing the buffers.
++  if (Private->UtpTmrlBase != NULL) {
++    Status = UfsMmioWrite32 (Private, UFS_HC_UTMRLRSR_OFFSET, 0);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_WARN, "UFS task list stop failed: %r\n", Status));
++    }
+   }
+ 
+-  ASSERT ((Data & UFS_HC_HCE_EN) == UFS_HC_HCE_EN);
++  if (Private->UtpTrlBase != NULL) {
++    Status = UfsMmioWrite32 (Private, UFS_HC_UTRLRSR_OFFSET, 0);
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_WARN, "UFS transfer list stop failed: %r\n", Status));
++    }
++  }
+ 
+   Status = UfsMmioWrite32 (Private, UFS_HC_ENABLE_OFFSET, 0);
+   if (EFI_ERROR (Status)) {
+@@ -2222,6 +2312,7 @@ UfsControllerStop (
+     return EFI_DEVICE_ERROR;
+   }
+ 
++  MemoryFence ();
+   DEBUG ((DEBUG_INFO, "UfsController is stopped\n"));
+ 
+   return EFI_SUCCESS;
+diff --git a/MdeModulePkg/Include/Protocol/UfsHostControllerPlatform.h b/MdeModulePkg/Include/Protocol/UfsHostControllerPlatform.h
+index d7ab738..15884fd 100644
+--- a/MdeModulePkg/Include/Protocol/UfsHostControllerPlatform.h
++++ b/MdeModulePkg/Include/Protocol/UfsHostControllerPlatform.h
+@@ -10,7 +10,7 @@ SPDX-License-Identifier: BSD-2-Clause-Patent
+ 
+ #include <Protocol/UfsHostController.h>
+ 
+-#define EDKII_UFS_HC_PLATFORM_PROTOCOL_VERSION  3
++#define EDKII_UFS_HC_PLATFORM_PROTOCOL_VERSION  4
+ 
+ extern EFI_GUID  gEdkiiUfsHcPlatformProtocolGuid;
+ 
+@@ -79,7 +79,8 @@ typedef enum {
+   EdkiiUfsHcPreHce,
+   EdkiiUfsHcPostHce,
+   EdkiiUfsHcPreLinkStartup,
+-  EdkiiUfsHcPostLinkStartup
++  EdkiiUfsHcPostLinkStartup,
++  EdkiiUfsHcLinkReady
+ } EDKII_UFS_HC_PLATFORM_CALLBACK_PHASE;
+ 
+ typedef enum {
+@@ -96,7 +97,7 @@ typedef enum {
+   @param[in]      CallbackPhase     Specifies when the platform protocol is called
+   @param[in, out] CallbackData      Data specific to the callback phase.
+                                     For PreHce and PostHce - EDKII_UFS_HC_DRIVER_INTERFACE.
+-                                    For PreLinkStartup and PostLinkStartup - EDKII_UFS_HC_DRIVER_INTERFACE.
++                                    For PreLinkStartup, LinkReady and PostLinkStartup - EDKII_UFS_HC_DRIVER_INTERFACE.
+ 
+   @retval EFI_SUCCESS            Override function completed successfully.
+   @retval EFI_INVALID_PARAMETER  CallbackPhase is invalid or CallbackData is NULL when phase expects valid data.
+@@ -136,4 +137,10 @@ struct _EDKII_UFS_HC_PLATFORM_PROTOCOL {
+   /// Flag to skip link startup.
+   ///
+   BOOLEAN                                   SkipLinkStartup;
++  ///
++  /// Version 4. Request a LinkReady callback after DME_LINKSTARTUP succeeds
++  /// and HCS.DP is set, before UTP request list initialization. Skipping
++  /// link startup also skips this callback.
++  ///
++  BOOLEAN                                   NotifyLinkReady;
+ };

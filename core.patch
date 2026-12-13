@@ -1,0 +1,269 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/MemoryInitPeiLib/MemoryInitPei.c b/Silicon/Silicium/SiliciumPkg/Library/MemoryInitPeiLib/MemoryInitPei.c
+index 035254a..d0f0a0e 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/MemoryInitPeiLib/MemoryInitPei.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/MemoryInitPeiLib/MemoryInitPei.c
+@@ -11,6 +11,19 @@
+ #include <Library/DebugLib.h>
+ #include <Library/HobLib.h>
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++VOID
++CamelliaSecProgress (
++  IN UINT32   Color,
++  IN BOOLEAN  MmuEnabled
++  );
++VOID
++CamelliaSecStage (
++  IN UINT32       Stage,
++  IN CONST CHAR8  *Label
++  );
++#endif
++
+ VOID
+ BuildMemoryTypeInformationHob ();
+ 
+@@ -142,6 +155,9 @@ MemoryPeim (
+     Index++;
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecProgress (0x00FFFFFFU, FALSE);
++#endif
+   // Configure MMU
+   Status = ArmConfigureMmu (MemoryTable, &TranslationTableBase, &TranslationTableSize);
+   if (EFI_ERROR (Status)) {
+@@ -149,10 +165,17 @@ MemoryPeim (
+     return Status;
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecProgress (0x0000FFFFU, TRUE);
++  CamelliaSecStage (13, "MMU CONFIG RETURNED");
++#endif
+   // Build Memory Type Info HOB
+   if (FeaturePcdGet (PcdPrePiProduceMemoryTypeInformationHob)) {
+     BuildMemoryTypeInformationHob ();
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecStage (14, "MEMORY PEIM DONE");
++#endif
+   return EFI_SUCCESS;
+ }
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S
+index c508b98..35adf7d 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S
++++ b/Silicon/Silicium/SiliciumPkg/Sec/AArch64/Exception.S
+@@ -12,6 +12,27 @@
+ //
+ // Exception Handler
+ //
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++#define TO_HANDLER                              \
++  EL1_OR_EL2 (x1)                               \
++1:mrs  x1, elr_el1                             ;\
++  mrs  x2, esr_el1                             ;\
++  mrs  x3, far_el1                             ;\
++  mrs  x4, sctlr_el1                           ;\
++  bic  x4, x4, #1                               ;\
++  msr  sctlr_el1, x4                           ;\
++  isb                                          ;\
++  b    3f                                      ;\
++2:mrs  x1, elr_el2                             ;\
++  mrs  x2, esr_el2                             ;\
++  mrs  x3, far_el2                             ;\
++  mrs  x4, sctlr_el2                           ;\
++  bic  x4, x4, #1                               ;\
++  msr  sctlr_el2, x4                           ;\
++  isb                                          ;\
++3:bl   ASM_PFX (CamelliaSecException)           ;\
++  b    .                                       ;
++#else
+ #define TO_HANDLER                         \
+   EL1_OR_EL2 (x1)                          \
+ 1:mrs  x1, elr_el1                        ;\
+@@ -19,6 +40,8 @@
+ 2:mrs  x1, elr_el2                        ;\
+ 3:bl   ASM_PFX (SecCommonExceptionEntry)  ;
+ 
++#endif
++
+ //
+ // Excetion Vector
+ //
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+index 8d586b3..afdae2d 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -18,6 +18,19 @@
+ 
+ #include "Sec.h"
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++VOID
++CamelliaSecProgress (
++  IN UINT32   Color,
++  IN BOOLEAN  MmuEnabled
++  );
++VOID
++CamelliaSecStage (
++  IN UINT32       Stage,
++  IN CONST CHAR8  *Label
++  );
++#endif
++
+ #ifndef MDEPKG_NDEBUG
+ STATIC
+ VOID
+@@ -26,8 +39,16 @@ ClearFrameBuffer (VOID)
+   EFI_MEMORY_REGION_DESCRIPTOR FrameBufferRegion;
+ 
+   // Locate "Display Reserved" Memory Region
+-  LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
+-  LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
++  EFI_STATUS Status;
++
++  Status = LocateMemoryRegionByName ("Display Reserved", &FrameBufferRegion);
++  if (Status == EFI_NOT_FOUND) {
++    Status = LocateMemoryRegionByName ("Display_Reserved", &FrameBufferRegion);
++  }
++
++  if (EFI_ERROR (Status)) {
++    return;
++  }
+ 
+   // Clear Memory Region
+   if (FrameBufferRegion.Address != 0 && FrameBufferRegion.Length != 0) {
+@@ -59,8 +80,15 @@ InitializeMemory (VOID)
+   EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
+ 
+   // Locate "DXE Heap" Memory Region
+-  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
+-  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
++  Status = LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
++  if (Status == EFI_NOT_FOUND) {
++    Status = LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
++  }
++
++  if (EFI_ERROR (Status)) {
++    DEBUG ((EFI_D_ERROR, "Failed to locate the DXE heap: %r\n", Status));
++    return Status;
++  }
+ 
+   // Save UEFI Memory Details
+   UINTN UefiMemoryBase = UefiMemoryRegion.Address;
+@@ -72,6 +100,13 @@ InitializeMemory (VOID)
+     return EFI_NOT_FOUND;
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  // Linux hot-jump reuses DDR that can still have valid old cache lines.
++  // Discard the entire heap while C=0, before creating any UEFI HOBs/tables.
++  // Never write back inherited Linux cache contents over our physical data.
++  InvalidateDataCacheRange ((VOID *)UefiMemoryBase, UefiMemorySize);
++  CamelliaSecProgress (0x00FF8000U, FALSE);
++#endif
+   // Initialize HOB List
+   HobList = HobConstructor ((VOID *)UefiMemoryBase, UefiMemorySize, (VOID *)UefiMemoryBase, (VOID *)(UefiMemoryBase + UefiMemorySize));
+   PrePeiSetHobList (HobList);
+@@ -82,8 +117,14 @@ InitializeMemory (VOID)
+     return Status;
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecProgress (0x0000FFFFU, TRUE);
++#endif
+   // Build Stack HOB
+   BuildStackHob (FixedPcdGet64 (PcdCPUCoresStackBase), FixedPcdGet32 (PcdCPUCorePrimaryStackSize));
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecStage (20, "SEC MEMORY READY");
++#endif
+ 
+   return EFI_SUCCESS;
+ }
+@@ -112,27 +153,42 @@ SecMain (VOID)
+   SaveAndSetDebugTimerInterrupt (TRUE);
+ #endif
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecProgress (0x00FFFF00U, FALSE);
++#endif
+   // Initialize Memory
+   Status = InitializeMemory ();
+   if (EFI_ERROR (Status)) {
+     return;
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecProgress (0x0000FFFFU, TRUE);
++#endif
+   // Build CPU HOB
+   BuildCpuHob (ArmGetPhysicalAddressBits (), PcdGet8 (PcdPrePiCpuIoSize));
+ 
+   // Set the Boot Mode
+   SetBootMode (BOOT_WITH_DEFAULT_SETTINGS);
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecStage (21, "PLATFORM HOBS NEXT");
++#endif
+   // Initialize Platform HOBs
+   Status = PlatformPeim ();
+   if (EFI_ERROR (Status)) {
+     return;
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecStage (22, "CONSTRUCTORS NEXT");
++#endif
+   // Run Library Cconstructors
+   ProcessLibraryConstructorList ();
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecStage (23, "FV DECOMPRESS NEXT");
++#endif
+   // Decompress all FVs
+   Status = DecompressFirstFv ();
+   if (EFI_ERROR (Status)) {
+@@ -140,8 +196,15 @@ SecMain (VOID)
+     return;
+   }
+ 
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecProgress (0x00FF00FFU, TRUE);
++  CamelliaSecStage (24, "LOAD DXE CORE");
++#endif
+   // Load DXE Core
+   Status = LoadDxeCoreFromFv (NULL, 0);
++#ifdef CAMELLIA_HOTJUMP_PROGRESS
++  CamelliaSecStage (94, "DXE CORE RETURNED");
++#endif
+   if (EFI_ERROR (Status)) {
+     DEBUG ((EFI_D_ERROR, "Failed to Load DXE Core! Status = %r\n", Status));
+   }
+diff --git a/build_uefi.py b/build_uefi.py
+index 0d08e3f..5e9e162 100755
+--- a/build_uefi.py
++++ b/build_uefi.py
+@@ -485,6 +485,8 @@ def main ():
+     cleanup_old_build (ctx.device, ctx.device_model, ctx.cleanup)
+ 
+     # Remove Mu_Basecore Patches
++    handle_git_patch (MU_BASECORE_PATH, "Camellia-UfsReadOnly.patch", True)
++    handle_git_patch (MU_BASECORE_PATH, "Camellia-MmuProgress.patch", True)
+     for patch_name in ["Auth-Service.patch", "Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]:
+         handle_git_patch (MU_BASECORE_PATH, patch_name, True)
+ 
+@@ -506,7 +508,12 @@ def main ():
+         sys.exit (1)
+ 
+     # Apply Mu_Basecore Patches
+-    for patch_name in ["Auth-Service.patch", "Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]:
++    patches = ["Auth-Service.patch", "Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]
++    if ctx.device == "camellia":
++        patches.append ("Camellia-MmuProgress.patch")
++        patches.append ("Camellia-UfsReadOnly.patch")
++
++    for patch_name in patches:
+         if not handle_git_patch (MU_BASECORE_PATH, patch_name, False):
+             logger.error (f"Failed to Apply \"{patch_name}\" Git Patch!")
+             sys.exit (1)

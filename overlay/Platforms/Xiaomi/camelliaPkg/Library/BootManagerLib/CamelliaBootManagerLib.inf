@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = CamelliaBootManagerLib
+  FILE_GUID = 5771C3CB-C2D2-49BB-9259-9E8CE20354F3
+  MODULE_TYPE = DXE_DRIVER
+  LIBRARY_CLASS = DeviceBootManagerLib|DXE_DRIVER
+[Sources]
+  CamelliaBootManager.c
+  CamelliaUsbReport.c
+  CamelliaUsbReport.h
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MsCorePkg/MsCorePkg.dec
+[LibraryClasses]
+  IoLib
+  TimerLib
+  DevicePathLib
+  BaseLib
+  MemoryAllocationLib
+  PrintLib
+  BaseMemoryLib
+  UefiBootServicesTableLib
+  UefiLib
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEdkiiUfsHostControllerProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+
+[Guids]
+  gEfiEventPreReadyToBootGuid
+  gEfiFileInfoGuid
+
+  gEfiAcpiTableGuid

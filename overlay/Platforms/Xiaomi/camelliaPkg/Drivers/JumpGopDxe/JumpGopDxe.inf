@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = CamelliaJumpGopDxe
+  FILE_GUID = 6728163B-8496-4A38-B643-4BA6AA65D475
+  MODULE_TYPE = DXE_DRIVER
+  ENTRY_POINT = JumpGopEntry
+[Sources]
+  JumpGopDxe.c
+[Packages]
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  DxeServicesTableLib
+  UefiDriverEntryPoint
+[Protocols]
+  gEfiDevicePathProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+[Depex]
+  TRUE

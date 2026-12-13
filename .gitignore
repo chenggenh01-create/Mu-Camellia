@@ -1,0 +1,11 @@
+/inputs/
+/outputs/
+/work/
+__pycache__/
+*.img
+*.iso
+*.wim
+*.dtb
+*.fd
+*.ko
+*.log

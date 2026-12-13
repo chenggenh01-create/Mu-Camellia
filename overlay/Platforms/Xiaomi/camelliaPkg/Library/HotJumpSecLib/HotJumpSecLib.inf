@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION   = 0x00010005
+  BASE_NAME     = CamelliaHotJumpSecLib
+  FILE_GUID     = F3A6CFA4-063C-4EED-9FE4-51B08FEEB237
+  MODULE_TYPE   = SEC
+  LIBRARY_CLASS = PlatformSecLib
+
+[Sources]
+  HotJumpSec.c
+
+[Sources.AArch64]
+  Entry.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  IoLib
+  MemoryMapHelperLib
+  PrintLib
+  SerialPortLib
